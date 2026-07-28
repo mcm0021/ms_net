@@ -14,6 +14,33 @@ https://github.com/tamarott/SinGAN
 
 """
 
+class FiLMGenerator(nn.Module):
+    num_beta_gamma = 2
+
+    def __init__(self, film_input_dim, num_params_to_film, hidden_layers):
+        super(FiLMGenerator, self).__init__()
+        self.film_input_dim = film_input_dim
+        self.num_params_to_film = num_params_to_film
+        self.film_output_dim = self.num_beta_gamma * num_params_to_film
+
+        self.mlp = nn.Sequential()
+        layer_sizes = [self.film_input_dim] + hidden_layers + [self.film_output_dim]
+        for i in range(len(layer_sizes) - 1): 
+            self.mlp.append(nn.Linear(layer_sizes[i], layer_sizes[i + 1]))
+            if i < len(layer_sizes) - 2: 
+                self.mlp.append(nn.ReLU())
+
+    def forward(self, x): 
+        # assert len(x.shape) == 2
+        # assert x.shape[1] == self.film_input_dim
+
+        film_output = self.mlp(x)
+        beta, delta_gamma = torch.chunk(film_output, chunks=self.num_beta_gamma, dim=1)
+        gamma = delta_gamma + 1
+
+        return beta, gamma
+
+#TODO pass gamma and beta through those networks 
 
 def get_trainable_models(scales, features, filters, f_mult):
     
@@ -85,29 +112,51 @@ class get_model(nn.Module):
                             nn.Conv3d( max(new_ncf,ncf_min), nc_out, kernel_size=1,
                                        stride=1, padding=0)) # no pad needed since 1x1x1
             
-    def forward(self,x):
-        x = self.head(x)
-        x = self.body(x)
+    def forward(self,x, beta = None, gamma = None):
+        x = self.head(x, beta, gamma)
+        for module in self.body:
+            x = module(x, beta, gamma)
         x = self.tail(x)
         return x
 
 
 
-
-class ConvBlock3D( nn.Sequential ):
+class ConvBlock3D( nn.Module ):
     def __init__(self, in_channel, out_channel, ker_size, padd, stride, norm):
         super(ConvBlock3D,self).__init__()
-        self.add_module( 'conv',
-                         nn.Conv3d( in_channel, 
+        self.conv = nn.Conv3d( in_channel, 
                                     out_channel,
                                     kernel_size=ker_size,
                                     stride=stride,
-                                    padding=padd ) ),
+                                    padding=padd ) 
+        self.use_norm = norm
         if norm == True:
-            self.add_module( 'i_norm', nn.InstanceNorm3d( out_channel ) ),
-        self.add_module( 'CeLU', nn.CELU( inplace=False ) )
-        
-        
+            self.i_norm = nn.InstanceNorm3d( out_channel )
+        self.celu = nn.CELU( inplace=False ) 
+
+
+
+    #TODO forward function with gamma and beta
+
+    def forward(self, x, beta = None, gamma = None):
+        """
+        x: Tensor(batch_size, in_channel, first_dim, second_dim, third_dim)
+        beta: Tensor(batch_size, out_channel)
+        gamma: Tensor(batch_size, out_channel)
+        """
+        x = self.conv(x)
+        if self.use_norm:
+            x = self.i_norm(x)
+
+        if gamma is not None and beta is not None:
+            # batch_size = x.shape[0]
+            gamma = gamma.view(-1, 1, 1, 1)
+            beta = beta.view(-1, 1, 1, 1)
+
+            x = x * gamma + beta
+
+
+        return self.celu(x)
 
 class MS_Net(nn.Module):
     
@@ -124,12 +173,20 @@ class MS_Net(nn.Module):
                  ):
         
         super(MS_Net, self).__init__()
+
         
         self.net_name = net_name
         self.scales   = num_scales
         self.feats    = num_features
         self.feats    = num_features
         self.device   = device
+
+        num_params_to_film = 0; 
+        for scale in range(self.scales): 
+            num_params_to_film += 5 * num_filters * f_mult**scale
+        
+        self.film_generator = FiLMGenerator(1, num_params_to_film, [32])
+        #TODO multi layer perceptron / film generator 
         
         self.models   = nn.ModuleList( 
                                 get_trainable_models( num_scales,
@@ -142,17 +199,27 @@ class MS_Net(nn.Module):
         
         
         
-    def forward(self, x_list, masks):
+    def forward(self, x_list, masks, scalar_vec):
+
         assert x_list[0].shape[1] == self.feats, \
         f'The number of features provided {x_list[0].shape[1]} \
             does not match with the input size {self.feats}'
+
+        #TODO pass gamma and beta to each module 
+        # Done 
+        beta, gamma = self.film_generator(torch.as_tensor([scalar_vec], dtype=torch.float32).to(self.device))
+
         # Carry-out the first prediction (pass through the coarsest model)
-        y = [ self.models[0]( x_list[0] ) ]
+        current_beta = beta[:, :self.models[0].head.conv.out_channels]
+        current_gamma = gamma[:, :self.models[0].head.conv.out_channels]
+        y = [ self.models[0]( x_list[0], current_beta, current_gamma ) ]
         for scale,[ model,x ] in enumerate(zip( self.models[1:],x_list[1:] )):
+            current_beta = beta[:, :model.head.conv.out_channels]
+            current_gamma = gamma[:, :model.head.conv.out_channels]
             y_up = scale_tensor( y[scale], scale_factor=2 )*masks[scale]
-            y.append( model( torch.cat((x,y_up),dim=1) ) + y_up )
+            y.append( model( torch.cat((x,y_up),dim=1), current_beta, current_gamma ) + y_up )
         return y
-        
+
         
     def scale_init(self):
         factor  = 0.3*np.e**(1.9*self.scales)/2
