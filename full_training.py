@@ -1,11 +1,7 @@
 import torch
-import json
-import urllib.request
 import numpy as np
 
 from scipy.ndimage import distance_transform_edt
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from hdf5storage import loadmat
 from pathlib import Path
 from torch import nn
 from torch.optim import Adam
@@ -14,7 +10,7 @@ from torch.utils.data import Dataset, DataLoader
 
 from network_tools import get_masks
 from network_tools import scale_tensor
-from network import MS_Net
+from network import MS_Net_FiLM
 
 def preprocess_data(data, num_scales=2):
   """
@@ -50,15 +46,14 @@ def calc_loss(y_pred, y, loss_f, log):
 
     return loss, log
 
-class PorousMediaDataset(Dataset):
+class PorousMediaDatasetScalar(Dataset):
     """
-    Dataset specified to data at https://web.corral.tacc.utexas.edu/digitalporousmedia/DRP-372/.
     Images and simulations in root_dir.
     In init step for all images the euclidiean distance is calculated.
     Those and their corresponding simulations are preprocessed (scaled).
     Tasks are calculated and everything is loaded to RAM. 
     """
-    def __init__(self, root_dir: str, scales: int, transform=None):
+    def __init__(self, root_dir: str, scales: int, transform=None, input_channel=[0, 1, 2, 3, 4, 5], mask_channel=4, simulation_channel=0, scalar_channel=5):
         self.root_dir = Path(root_dir)
         self.scales = scales
         self.transform = transform
@@ -68,40 +63,26 @@ class PorousMediaDataset(Dataset):
         self.edist_scales = []
         self.masks = []
         self.sim_scales = []
+        self.scalar_inputs = []
 
-        for dir_path in sorted(self.root_dir.iterdir()):
-            if not dir_path.is_dir():
-                continue
+        for dir_path in sorted(self.root_dir.glob("*.pt")):
+            self.image_paths.append(str(dir_path))
 
-            simulation_path = dir_path / "LBM.mat"
-            image_path = dir_path / f"{dir_path.name}.mat"
-
-            if simulation_path.exists() and image_path.exists():
-                self.sim_image_paths.append(str(simulation_path))
-                self.image_paths.append(str(image_path))
                 
-        max_sim = 1e-8
-        for sim_path in self.sim_image_paths:
-            simulation = loadmat(sim_path)['uz']
-            current_max = np.max(np.abs(simulation))
-            if current_max > max_sim:
-                max_sim = current_max
-        
         temp_images = []
         temp_edist = []
         temp_masks = []
         temp_sims = []
+        temp_scalar_inputs = []
 
-        for img_path, sim_path in zip(self.image_paths, self.sim_image_paths):
-            image = loadmat(img_path)['bin']
-            simulation = loadmat(sim_path)['uz']
-
-            image = image.astype(np.float32)
-            image = -1 * image + 1
-            edist = distance_transform_edt(image)
-            edist = edist / np.amax(edist)
+        for img_path in self.image_paths:
+            tensor = torch.load(img_path, map_location="cpu").float()
+            image = tensor[input_channel]
+            mask_source = tensor[mask_channel]
+            simulation = tensor[simulation_channel]
+            edist = distance_transform_edt(mask_source.numpy() > 0)
+            edist = edist / np.amax(edist) if np.amax(edist) > 0 else edist
             edist_scale = preprocess_data(edist, self.scales)
-            simulation = simulation / max_sim
             sim_scale = preprocess_data(simulation, self.scales)
             masks = get_masks(edist_scale[-1], self.scales)
 
@@ -109,6 +90,7 @@ class PorousMediaDataset(Dataset):
             temp_edist.append([e.detach().clone() for e in edist_scale])
             temp_masks.append([m.detach().clone() for m in masks])
             temp_sims.append([s.detach().clone() for s in sim_scale])
+            temp_scalar_inputs.append(torch.tensor(tensor[scalar_channel]), dtype=torch.float32)
 
         self.images = torch.stack(temp_images)
         num_scales = len(temp_masks[0])
@@ -121,6 +103,7 @@ class PorousMediaDataset(Dataset):
         self.sim_scales = [
             torch.stack([sample[s] for sample in temp_sims]) for s in range(num_scales)
         ]
+        self.scalar_inputs = torch.stack(temp_scalar_inputs)
 
     def __len__(self):
         return len(self.image_paths)
@@ -130,13 +113,14 @@ class PorousMediaDataset(Dataset):
         edist_sample = [scale[idx] for scale in self.edist_scales]
         mask_sample = [scale[idx] for scale in self.masks]
         simulation = [scale[idx] for scale in self.sim_scales]
+        scalar_input = self.scalar_inputs[idx]
 
         if self.transform is not None:
             image = self.transform(image)
 
-        return image, edist_sample, mask_sample, simulation
+        return image, edist_sample, mask_sample, simulation, scalar_input
 
-def train(model: MS_Net,
+def train(model: MS_Net_FiLM,
           train_dataloader, val_dataloader,
           optimizer, scheduler, num_epochs, loss_function, accumulation_steps):
     """
@@ -154,13 +138,13 @@ def train(model: MS_Net,
         epoch_loss = 0
         optimizer.zero_grad()
 
-        for batch_idx, (_, image_scales, masks, simulation) in enumerate(train_dataloader):
+        for batch_idx, (_, image_scales, masks, simulation, scalar) in enumerate(train_dataloader):
 
             x_sample = [scale.squeeze(0).to(device) for scale in image_scales]
             mask_sample = [scale.squeeze(0).to(device) for scale in masks]
             y_sample = [scale.squeeze(0).to(device) for scale in simulation]
 
-            y_hat = model(x_sample, mask_sample, 1)
+            y_hat = model(x_sample, mask_sample, scalar)
 
             batch_loss, _ = calc_loss(y_hat, y_sample, loss_function, {})
             batch_loss.backward()
@@ -171,7 +155,9 @@ def train(model: MS_Net,
                 optimizer.step()
                 optimizer.zero_grad()
 
-        # scheduler.step(epoch_loss)
+            print(f'Epoch {epoch + 1}/{num_epochs} | Batch {batch_idx + 1}/{len(train_dataloader)} | Loss: {batch_loss.item()}')
+
+        scheduler.step(epoch_loss)
 
         if epoch % 100 == 0:
             loss_logs.append(epoch_loss)
@@ -180,13 +166,12 @@ def train(model: MS_Net,
             val_loss = 0
 
             with torch.no_grad():
-                for batch_idx, (_, image_scales, masks, simulation) in enumerate(val_dataloader):
+                for batch_idx, (_, image_scales, masks, simulation, scalar) in enumerate(val_dataloader):
                     x_sample = [scale.squeeze(0).to(device) for scale in image_scales]
                     mask_sample = [scale.squeeze(0).to(device) for scale in masks]
                     y_sample = [scale.squeeze(0).to(device) for scale in simulation]
 
-                    y_hat = model(x_sample, mask_sample, 1
-                    )
+                    y_hat = model(x_sample, mask_sample, scalar)
                     loss, _ = calc_loss(y_hat, y_sample, loss_function, {})
                     val_loss += loss.item()
 
@@ -198,24 +183,26 @@ def train(model: MS_Net,
     return loss_logs, val_loss_logs
 
 if __name__ == '__main__':
-    net = MS_Net(
+    net = MS_Net_FiLM(
                 num_scales   := 4,   # num of trainable convNets
                 num_features  = 1,   # input features (Euclidean distance, etc)
                 num_filters   = 2,   # num of kernels on each layer of the finest model (most expensive)
                 summary       = False # print the model summary
     )
-    # download_data("data")     
+    input_channel = [0, 1, 2, 3, 4]
+    target_channel = 0               
+    mask_channel = 4 
 
-    data = PorousMediaDataset("ms_net/data", num_scales)
-    train_data, test_data = torch.utils.data.random_split(data, [1, 1])
+    data = PorousMediaDatasetScalar("", num_scales, input_channel=input_channel, mask_channel=mask_channel, simulation_channel=target_channel)
+    train_data, test_data = torch.utils.data.random_split(data, [0.8, 0,2])
 
-    train_loader = DataLoader(train_data, batch_size=1, shuffle=True)
-    test_loader = DataLoader(test_data, batch_size=1, shuffle=True)
+    train_loader = DataLoader(train_data, batch_size=1, shuffle=False)
+    test_loader = DataLoader(test_data, batch_size=1, shuffle=False)
 
     learning_rate = 1e-4
     epochs = 2500
-    EFFECTIVE_BATCH_SIZE = 4
+    effective_batch_size = 4
     optimizer = Adam(net.parameters(), lr=learning_rate)
     scheduler = ReduceLROnPlateau(optimizer, threshold=1e-6, min_lr=1e-6, patience=25)
     loss_f = nn.MSELoss()
-    loss_logs, val_logs = train(net, train_loader, test_loader, optimizer, scheduler, epochs, loss_f, EFFECTIVE_BATCH_SIZE)
+    loss_logs, val_logs = train(net, train_loader, test_loader, optimizer, scheduler, epochs, loss_f, effective_batch_size)

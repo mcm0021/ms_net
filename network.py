@@ -30,12 +30,11 @@ class FiLMGenerator(nn.Module):
             if i < len(layer_sizes) - 2: 
                 self.mlp.append(nn.ReLU())
 
-    def forward(self, x): 
-        # assert len(x.shape) == 2
-        # assert x.shape[1] == self.film_input_dim
+    def forward(self, x):
 
         film_output = self.mlp(x)
-        beta, delta_gamma = torch.chunk(film_output, chunks=self.num_beta_gamma, dim=1)
+        # Split the output into beta and gamma
+        beta, delta_gamma = torch.chunk(film_output, chunks=self.num_beta_gamma)
         gamma = delta_gamma + 1
 
         return beta, gamma
@@ -114,6 +113,7 @@ class get_model(nn.Module):
             
     def forward(self,x, beta = None, gamma = None):
         x = self.head(x, beta, gamma)
+        # Apply FiLM parameters to each ConvBlock3D in the body
         for module in self.body:
             x = module(x, beta, gamma)
         x = self.tail(x)
@@ -140,17 +140,21 @@ class ConvBlock3D( nn.Module ):
 
     def forward(self, x, beta = None, gamma = None):
         """
-        x: Tensor(batch_size, in_channel, first_dim, second_dim, third_dim)
-        beta: Tensor(batch_size, out_channel)
-        gamma: Tensor(batch_size, out_channel)
+        x: Tensor(in_channel, first_dim, second_dim, third_dim)
+        beta: Tensor(out_channel)
+        gamma: Tensor(out_channel)
         """
         x = self.conv(x)
         if self.use_norm:
             x = self.i_norm(x)
 
         if gamma is not None and beta is not None:
-            # batch_size = x.shape[0]
-            gamma = gamma.view(-1, 1, 1, 1)
+            # Keep FiLM parameters aligned with feature map device/dtype.
+            gamma = gamma.to(device=x.device, dtype=x.dtype)
+            beta = beta.to(device=x.device, dtype=x.dtype)
+            # Reshape gamma and beta to match the dimensions of the feature map meaning they are broadcastable to the feature map dimensions, 
+            # which is (out_channels, depth, height, width).
+            gamma = gamma.view(-1, 1, 1, 1) 
             beta = beta.view(-1, 1, 1, 1)
 
             x = x * gamma + beta
@@ -158,7 +162,7 @@ class ConvBlock3D( nn.Module ):
 
         return self.celu(x)
 
-class MS_Net(nn.Module):
+class MS_Net_FiLM(nn.Module):
     
     def __init__(
                  self, 
@@ -168,11 +172,11 @@ class MS_Net(nn.Module):
                  num_filters  =  2, 
                  f_mult       =  4,  
                  device       =  'cpu',
-                 
+                 scalar_size   =  1,
                  summary      = False
                  ):
         
-        super(MS_Net, self).__init__()
+        super(MS_Net_FiLM, self).__init__()
 
         
         self.net_name = net_name
@@ -185,9 +189,7 @@ class MS_Net(nn.Module):
         for scale in range(self.scales): 
             num_params_to_film += 5 * num_filters * f_mult**scale
         
-        self.film_generator = FiLMGenerator(1, num_params_to_film, [32])
-        #TODO multi layer perceptron / film generator 
-        
+        self.film_generator = FiLMGenerator(scalar_size, num_params_to_film, [32])
         self.models   = nn.ModuleList( 
                                 get_trainable_models( num_scales,
                                                       num_features,
@@ -207,15 +209,19 @@ class MS_Net(nn.Module):
 
         #TODO pass gamma and beta to each module 
         # Done 
-        beta, gamma = self.film_generator(torch.as_tensor([scalar_vec], dtype=torch.float32).to(self.device))
+
+        device = x_list[0].device
+        self.film_generator = self.film_generator.to(device)
+        scalar_tensor = torch.as_tensor(scalar_vec, dtype=torch.float32, device=device)
+        beta, gamma = self.film_generator(scalar_tensor)
 
         # Carry-out the first prediction (pass through the coarsest model)
-        current_beta = beta[:, :self.models[0].head.conv.out_channels]
-        current_gamma = gamma[:, :self.models[0].head.conv.out_channels]
+        current_beta = beta[:self.models[0].head.conv.out_channels]
+        current_gamma = gamma[:self.models[0].head.conv.out_channels]
         y = [ self.models[0]( x_list[0], current_beta, current_gamma ) ]
         for scale,[ model,x ] in enumerate(zip( self.models[1:],x_list[1:] )):
-            current_beta = beta[:, :model.head.conv.out_channels]
-            current_gamma = gamma[:, :model.head.conv.out_channels]
+            current_beta = beta[:model.head.conv.out_channels]
+            current_gamma = gamma[:model.head.conv.out_channels]
             y_up = scale_tensor( y[scale], scale_factor=2 )*masks[scale]
             y.append( model( torch.cat((x,y_up),dim=1), current_beta, current_gamma ) + y_up )
         return y
