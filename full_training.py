@@ -54,7 +54,14 @@ class PorousMediaDatasetScalar(Dataset):
     Those and their corresponding simulations are preprocessed (scaled).
     Tasks are calculated and everything is loaded to RAM. 
     """
-    def __init__(self, root_dir: str, scales: int, transform=None, input_channel=[0, 1, 2, 3, 4, 5], mask_channel=4, simulation_channel=0, scalar_channel=5):
+    def __init__(self, 
+                 root_dir: str, 
+                 scales: int, 
+                 scalar_values: torch.Tensor,
+                 transform=None, 
+                 input_channel=[0, 1, 2, 3, 4, 5], 
+                 mask_channel=4, 
+                 simulation_channel=0):
         self.root_dir = Path(root_dir)
         self.scales = scales
         self.transform = transform
@@ -64,7 +71,6 @@ class PorousMediaDatasetScalar(Dataset):
         self.edist_scales = []
         self.masks = []
         self.sim_scales = []
-        self.scalar_inputs = []
 
         for dir_path in sorted(self.root_dir.glob("*.pt")):
             self.image_paths.append(str(dir_path))
@@ -74,7 +80,6 @@ class PorousMediaDatasetScalar(Dataset):
         temp_edist = []
         temp_masks = []
         temp_sims = []
-        temp_scalar_inputs = []
 
         for img_path in self.image_paths:
             tensor = torch.load(img_path, map_location="cpu").float()
@@ -91,7 +96,6 @@ class PorousMediaDatasetScalar(Dataset):
             temp_edist.append([e.detach().clone() for e in edist_scale])
             temp_masks.append([m.detach().clone() for m in masks])
             temp_sims.append([s.detach().clone() for s in sim_scale])
-            temp_scalar_inputs.append(torch.tensor(tensor[scalar_channel]), dtype=torch.float32)
 
         self.images = torch.stack(temp_images)
         num_scales = len(temp_masks[0])
@@ -104,7 +108,7 @@ class PorousMediaDatasetScalar(Dataset):
         self.sim_scales = [
             torch.stack([sample[s] for sample in temp_sims]) for s in range(num_scales)
         ]
-        self.scalar_inputs = torch.stack(temp_scalar_inputs)
+        self.scalar_inputs = scalar_values
 
     def __len__(self):
         return len(self.image_paths)
@@ -190,7 +194,7 @@ class PorousMediaDataset(Dataset):
 
         return image, edist_sample, mask_sample, simulation
 
-def train(model: MS_Net_FiLM,
+def train_film(model: MS_Net_FiLM,
           train_dataloader, val_dataloader,
           optimizer, scheduler, num_epochs, loss_function, accumulation_steps):
     """
@@ -315,7 +319,7 @@ def train(model: MS_Net,
     return loss_logs, val_loss_logs
 
 if __name__ == '__main__':
-    net = MS_Net(
+    net = MS_Net_FiLM(
                 num_scales   := 4,   # num of trainable convNets
                 num_features  = 1,   # input features (Euclidean distance, etc)
                 num_filters   = 2,   # num of kernels on each layer of the finest model (most expensive)
@@ -324,8 +328,9 @@ if __name__ == '__main__':
     input_channel = [0, 1, 2, 3, 4]
     target_channel = 0               
     mask_channel = 4 
+    scalar_values = torch.tensor([0.1, 0.2, 0.3, 0.4, 0.5], dtype=torch.float32)
 
-    data = PorousMediaDataset("share", num_scales, input_channel=input_channel, mask_channel=mask_channel, simulation_channel=target_channel)
+    data = PorousMediaDatasetScalar("share", num_scales, scalar_values, input_channel=input_channel, mask_channel=mask_channel, simulation_channel=target_channel)
     # train_data, test_data = torch.utils.data.random_split(data, [0.8, 0,2])
 
     train_loader = DataLoader(data, batch_size=1, shuffle=False)
@@ -337,4 +342,4 @@ if __name__ == '__main__':
     optimizer = Adam(net.parameters(), lr=learning_rate)
     scheduler = ReduceLROnPlateau(optimizer, threshold=1e-6, min_lr=1e-6, patience=25)
     loss_f = nn.MSELoss()
-    loss_logs, val_logs = train(net, train_loader, test_loader, optimizer, scheduler, epochs, loss_f, effective_batch_size)
+    loss_logs, val_logs = train_film(net, train_loader, test_loader, optimizer, scheduler, epochs, loss_f, effective_batch_size)
